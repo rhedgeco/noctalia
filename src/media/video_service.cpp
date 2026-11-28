@@ -11,7 +11,8 @@
 
 #if NOCTALIA_HAVE_VIDEO
 #include <EGL/egl.h>
-#include <GLES2/gl2.h>
+#include <GLES3/gl3.h>
+#include <cstring>
 #include <dlfcn.h>
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
@@ -27,12 +28,60 @@ namespace {
 
 namespace {
 
-  void* getProcAddress(void* /*ctx*/, const char* name) {
+  void* lookupGl(const char* name) {
     void* proc = reinterpret_cast<void*>(eglGetProcAddress(name));
     if (proc == nullptr) {
       proc = dlsym(RTLD_DEFAULT, name);
     }
     return proc;
+  }
+
+  // mpv 0.40 and 0.41 create a GL fence at the end of every mpv_render_context_render() and never
+  // delete it (mpv #17217, fixed in 0.42), leaking driver memory per frame. On those versions
+  // glFenceSync is routed through a hook that remembers the most recent fence, so render() can
+  // delete the one created by the frame it just rendered. Rendering only happens on the main
+  // thread, so a plain global is enough.
+  using FenceSyncFn = GLsync (*)(GLenum, GLbitfield);
+  using DeleteSyncFn = void (*)(GLsync);
+  FenceSyncFn g_realFenceSync = nullptr;
+  DeleteSyncFn g_realDeleteSync = nullptr;
+  GLsync g_lastFence = nullptr;
+
+  GLsync fenceSyncHook(GLenum condition, GLbitfield flags) {
+    g_lastFence = g_realFenceSync(condition, flags);
+    return g_lastFence;
+  }
+
+  // ctx is non-null when the fence workaround is enabled for this render context.
+  void* getProcAddress(void* ctx, const char* name) {
+    void* proc = lookupGl(name);
+    if (ctx != nullptr && proc != nullptr && std::strcmp(name, "glFenceSync") == 0) {
+      g_realFenceSync = reinterpret_cast<FenceSyncFn>(proc);
+      return reinterpret_cast<void*>(&fenceSyncHook);
+    }
+    return proc;
+  }
+
+  bool hasFrameFenceLeak(mpv_handle* mpv) {
+    char* version = mpv_get_property_string(mpv, "mpv-version");
+    if (version == nullptr) {
+      return false;
+    }
+    // "mpv v0.41.0" or "mpv 0.41.0"; git builds look like "mpv v0.41.0-123-gabcdef" and may
+    // already carry the fix. Deleting a fence mpv still owns would be worse than the leak, so
+    // anything but a 0.40/0.41 release is treated as unaffected.
+    std::string_view text = version;
+    bool affected = false;
+    if (text.starts_with("mpv ")) {
+      text.remove_prefix(4);
+      if (text.starts_with('v')) {
+        text.remove_prefix(1);
+      }
+      const bool release = text.find("-g") == std::string_view::npos;
+      affected = release && (text.starts_with("0.40.") || text.starts_with("0.41."));
+    }
+    mpv_free(version);
+    return affected;
   }
 
   // Binds a stream's context surfacelessly and restores whatever was current on exit, so the
@@ -108,6 +157,10 @@ public:
     mpv_set_option_string(m_mpv, "input-vo-keyboard", "no");
     mpv_set_option_string(m_mpv, "load-scripts", "no");
     mpv_set_option_string(m_mpv, "ytdl", "no");
+    // FFmpeg otherwise starts a frame thread per core. On a 4K loop that costs ~500 MB up front
+    // and grows steadily across loop seeks; four threads still decode 4K in real time in software,
+    // and hardware decoding barely uses them.
+    mpv_set_option_string(m_mpv, "vd-lavc-threads", "4");
     mpv_request_log_messages(m_mpv, "warn");
 
     if (const int err = mpv_initialize(m_mpv); err < 0) {
@@ -116,6 +169,12 @@ public:
     }
 
     m_eglDisplay = shared.display();
+    m_deleteFrameFence = hasFrameFenceLeak(m_mpv);
+    if (m_deleteFrameFence) {
+      g_realDeleteSync = reinterpret_cast<DeleteSyncFn>(lookupGl("glDeleteSync"));
+      m_deleteFrameFence = g_realDeleteSync != nullptr;
+      kLog.debug("working around mpv 0.40/0.41 per-frame fence leak");
+    }
     try {
       m_context = shared.createContext(shared.rootContext(), "video");
     } catch (const std::exception& e) {
@@ -129,7 +188,10 @@ public:
         kLog.warn("could not make video context current");
         return false;
       }
-      mpv_opengl_init_params glParams{.get_proc_address = &getProcAddress, .get_proc_address_ctx = nullptr};
+      mpv_opengl_init_params glParams{
+          .get_proc_address = &getProcAddress,
+          .get_proc_address_ctx = m_deleteFrameFence ? this : nullptr,
+      };
       std::array<mpv_render_param, 4> params = {{
           {MPV_RENDER_PARAM_API_TYPE, const_cast<char*>(MPV_RENDER_API_TYPE_OPENGL)},
           {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &glParams},
@@ -250,7 +312,13 @@ private:
         {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block},
         {MPV_RENDER_PARAM_INVALID, nullptr},
     }};
+    g_lastFence = nullptr;
     mpv_render_context_render(m_render, params.data());
+    // done_frame's fence is always the last one a render creates (upload fences come earlier).
+    if (m_deleteFrameFence && g_lastFence != nullptr) {
+      g_realDeleteSync(g_lastFence);
+    }
+    g_lastFence = nullptr;
     // The texture is sampled from other contexts in the share group; finishing here is the
     // simplest way to guarantee they see the completed frame.
     glFinish();
@@ -317,6 +385,7 @@ private:
   int m_width = 0;
   int m_height = 0;
   bool m_hasFrame = false;
+  bool m_deleteFrameFence = false;
 };
 
 #else
